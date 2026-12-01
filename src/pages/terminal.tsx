@@ -170,6 +170,15 @@ export default function ShilpiWebTerminal() {
   const [errorMessage, setErrorMessage] = useState('');
   const [demoNotice, setDemoNotice] = useState('');
 
+  // New-User Studio Registration State (when OTP verifies an unregistered phone)
+  const [needsRegistration, setNeedsRegistration] = useState(false);
+  const [verifiedPhone, setVerifiedPhone] = useState('');
+  const [regOwnerName, setRegOwnerName] = useState('');
+  const [regBusinessName, setRegBusinessName] = useState('');
+  const [regBusinessTypes, setRegBusinessTypes] = useState<string[]>(['Bridal Makeup']);
+  const [regCity, setRegCity] = useState('');
+  const [regAddress, setRegAddress] = useState('');
+
   // QR Pairing State (Requires genuine backend session so mobile authorization succeeds)
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [socket, setSocket] = useState<Socket | null>(null);
@@ -179,40 +188,82 @@ export default function ShilpiWebTerminal() {
   const sessionExpiresAtRef = useRef<number>(0);
   const isPairedRef = useRef<boolean>(false);
   const socketRef = useRef<Socket | null>(null);
+  const qrRequestInFlightRef = useRef<boolean>(false);
+  const qrRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const qrRetryAttemptRef = useRef<number>(0);
+  const activeTabRef = useRef<'phone' | 'qr'>(activeTab);
+  const sessionRef = useRef<UserSession | null>(session);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  useEffect(() => {
+    sessionRef.current = session;
+  }, [session]);
 
   const saveAndSetSession = useCallback((userSession: UserSession) => {
     if (isPairedRef.current) return;
     isPairedRef.current = true;
+    sessionRef.current = userSession;
+    setNeedsRegistration(false);
     setSession(userSession);
     localStorage.setItem('shilpi_token', userSession.token);
     localStorage.setItem('shilpi_user_session', JSON.stringify(userSession));
   }, []);
 
-  // Request a fresh pairing session (via REST with Socket.io fallback)
+  // Request a fresh pairing session (via REST with Socket.io fallback + auto-retry)
   const requestFreshQrSession = useCallback(async (force = false) => {
-    // If we already have a valid session and not forcing, keep it
-    if (!force && currentSessionIdRef.current && sessionExpiresAtRef.current > Date.now()) {
+    if (sessionRef.current || isPairedRef.current) return;
+
+    // If we already have a valid non-expiring session and not forcing, keep it
+    if (!force && currentSessionIdRef.current && sessionExpiresAtRef.current > Date.now() + 5000) {
       if (socketRef.current && socketRef.current.connected) {
         socketRef.current.emit('join_session', { sessionId: currentSessionIdRef.current });
       }
       return;
     }
 
+    if (qrRequestInFlightRef.current && !force) {
+      return;
+    }
+
+    if (qrRetryTimerRef.current) {
+      clearTimeout(qrRetryTimerRef.current);
+      qrRetryTimerRef.current = null;
+    }
+
+    if (force) {
+      currentSessionIdRef.current = null;
+      sessionExpiresAtRef.current = 0;
+      setQrDataUrl(null);
+    }
+
     setPairingStatus('Generating fresh pairing QR...');
+    qrRequestInFlightRef.current = true;
+
+    const apiBase = getBackendUrl();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
 
     // 1. Try REST endpoint first (100% resilient across proxies, firewalls, and Vercel)
     try {
-      const res = await fetch(`${BACKEND_URL}/api/v1/auth/qr/session`, {
+      const res = await fetch(`${apiBase}/api/v1/auth/qr/session`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        ...(controller ? { signal: controller.signal } : {}),
       });
       if (res.ok) {
         const data = await res.json();
         if (data.success && data.sessionId && data.qrDataUrl) {
+          const ttlSeconds = Number(data.expiresInSeconds || 300);
           currentSessionIdRef.current = data.sessionId;
-          sessionExpiresAtRef.current = Date.now() + (data.expiresInSeconds || 300) * 1000;
+          sessionExpiresAtRef.current = Date.now() + ttlSeconds * 1000;
+          qrRetryAttemptRef.current = 0;
           setQrDataUrl(data.qrDataUrl);
-          setPairingStatus('Ready to scan (5:00)');
+          const mins = Math.floor(ttlSeconds / 60);
+          const secs = String(ttlSeconds % 60).padStart(2, '0');
+          setPairingStatus(`Ready to scan (${mins}:${secs})`);
           if (socketRef.current && socketRef.current.connected) {
             socketRef.current.emit('join_session', { sessionId: data.sessionId });
           }
@@ -220,13 +271,28 @@ export default function ShilpiWebTerminal() {
         }
       }
     } catch {
-      // Fall through to socket emission if REST is unreachable
+      // Fall through to socket emission and retry
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+      qrRequestInFlightRef.current = false;
     }
 
     // 2. Fallback to Socket.io emission
     if (socketRef.current && socketRef.current.connected) {
       socketRef.current.emit('request_pairing_qr');
+      return;
     }
+
+    // 3. Schedule capped backoff retry so the QR box never stays stuck blank
+    const attempt = Math.min(qrRetryAttemptRef.current + 1, 5);
+    qrRetryAttemptRef.current = attempt;
+    const delayMs = Math.min(1500 * attempt, 8000);
+    setPairingStatus('Reconnecting to pairing server...');
+    qrRetryTimerRef.current = setTimeout(() => {
+      if (!sessionRef.current && !isPairedRef.current && !currentSessionIdRef.current) {
+        void requestFreshQrSession(false);
+      }
+    }, delayMs);
   }, []);
 
   // Dashboard Data State
@@ -296,7 +362,8 @@ export default function ShilpiWebTerminal() {
 
     const s = io(socketEndpoint, {
       path: '/socket.io',
-      transports: ['websocket', 'polling'],
+      // Use HTTP polling behind HTTPS reverse proxies since standard rewrites cannot upgrade WebSockets
+      transports: isHttps ? ['polling'] : ['websocket', 'polling'],
       reconnection: true,
       reconnectionAttempts: 100,
       reconnectionDelay: 1000,
@@ -305,16 +372,19 @@ export default function ShilpiWebTerminal() {
     setSocket(s);
     socketRef.current = s;
 
-    // Eagerly request initial session
-    requestFreshQrSession();
+    // Eagerly request initial session when unauthenticated
+    if (!sessionRef.current) {
+      void requestFreshQrSession();
+    }
 
     s.on('connect', () => {
       console.log('[Terminal Socket] Connected via', s.io.engine.transport.name);
+      if (sessionRef.current || isPairedRef.current) return;
       // Rejoin existing session if still valid, or request if none exists
-      if (currentSessionIdRef.current && sessionExpiresAtRef.current > Date.now()) {
+      if (currentSessionIdRef.current && sessionExpiresAtRef.current > Date.now() + 5000) {
         s.emit('join_session', { sessionId: currentSessionIdRef.current });
       } else {
-        requestFreshQrSession();
+        void requestFreshQrSession();
       }
     });
 
@@ -324,10 +394,14 @@ export default function ShilpiWebTerminal() {
 
     s.on('pairing_qr_generated', (data: { sessionId: string; qrDataUrl: string; expiresInSeconds: number }) => {
       console.log('[Terminal Socket] Official pairing QR received:', data.sessionId);
+      const ttlSeconds = Number(data.expiresInSeconds || 300);
       currentSessionIdRef.current = data.sessionId;
-      sessionExpiresAtRef.current = Date.now() + (data.expiresInSeconds || 300) * 1000;
+      sessionExpiresAtRef.current = Date.now() + ttlSeconds * 1000;
+      qrRetryAttemptRef.current = 0;
       setQrDataUrl(data.qrDataUrl);
-      setPairingStatus('Ready to scan (5:00)');
+      const mins = Math.floor(ttlSeconds / 60);
+      const secs = String(ttlSeconds % 60).padStart(2, '0');
+      setPairingStatus(`Ready to scan (${mins}:${secs})`);
     });
 
     s.on('pairing_authenticated', (data: any) => {
@@ -351,11 +425,11 @@ export default function ShilpiWebTerminal() {
 
     // 2-Second HTTP Polling Safety Net: Checks session status even if socket drops
     const statusPollInterval = setInterval(async () => {
-      if (isPairedRef.current || !currentSessionIdRef.current) return;
+      if (isPairedRef.current || sessionRef.current || !currentSessionIdRef.current) return;
       if (sessionExpiresAtRef.current <= Date.now()) return;
 
       try {
-        const res = await fetch(`${BACKEND_URL}/api/v1/auth/qr/status?sessionId=${currentSessionIdRef.current}`);
+        const res = await fetch(`${getBackendUrl()}/api/v1/auth/qr/status?sessionId=${currentSessionIdRef.current}`);
         if (res.ok) {
           const data = await res.json();
           if (data.success && data.status === 'paired' && data.token) {
@@ -372,9 +446,9 @@ export default function ShilpiWebTerminal() {
       }
     }, 2000);
 
-    // 1-Second Countdown Timer
+    // 1-Second Countdown Timer (auto-refreshes expired QR while viewing QR tab)
     const countdownInterval = setInterval(() => {
-      if (isPairedRef.current || !currentSessionIdRef.current) return;
+      if (isPairedRef.current || sessionRef.current || !currentSessionIdRef.current) return;
 
       const remaining = Math.max(0, Math.ceil((sessionExpiresAtRef.current - Date.now()) / 1000));
       if (remaining > 0) {
@@ -382,22 +456,46 @@ export default function ShilpiWebTerminal() {
         const secs = String(remaining % 60).padStart(2, '0');
         setPairingStatus(`Ready to scan (${mins}:${secs})`);
       } else {
+        currentSessionIdRef.current = null;
+        sessionExpiresAtRef.current = 0;
         setQrDataUrl(null);
-        setPairingStatus('QR code expired. Click Refresh.');
+        if (activeTabRef.current === 'qr') {
+          void requestFreshQrSession(true);
+        } else {
+          setPairingStatus('QR code expired. Click Refresh.');
+        }
       }
     }, 1000);
 
     return () => {
       clearInterval(statusPollInterval);
       clearInterval(countdownInterval);
+      if (qrRetryTimerRef.current) {
+        clearTimeout(qrRetryTimerRef.current);
+        qrRetryTimerRef.current = null;
+      }
       s.disconnect();
     };
   }, [requestFreshQrSession, saveAndSetSession]);
+
+  // Ensure a live QR is always generated whenever visiting or returning to the QR tab
+  useEffect(() => {
+    if (session || activeTab !== 'qr') return;
+    if (!qrDataUrl || !currentSessionIdRef.current || sessionExpiresAtRef.current <= Date.now() + 5000) {
+      void requestFreshQrSession(true);
+    }
+  }, [session, activeTab, qrDataUrl, requestFreshQrSession]);
 
   const handleLogout = () => {
     localStorage.removeItem('shilpi_token');
     localStorage.removeItem('shilpi_user_session');
     localStorage.removeItem(LOCAL_STORAGE_CACHE_KEY);
+    isPairedRef.current = false;
+    sessionRef.current = null;
+    currentSessionIdRef.current = null;
+    sessionExpiresAtRef.current = 0;
+    qrRetryAttemptRef.current = 0;
+    setQrDataUrl(null);
     setAppointments([]);
     setClients([]);
     setPackages([]);
@@ -409,6 +507,10 @@ export default function ShilpiWebTerminal() {
     setMobileMenuOpen(false);
     setOtpSent(false);
     setOtp('');
+    setNeedsRegistration(false);
+    setVerifiedPhone('');
+    setErrorMessage('');
+    setDemoNotice('');
   };
 
   // GSAP subtle entrance when switching sidebar sections
@@ -703,26 +805,32 @@ export default function ShilpiWebTerminal() {
     setLoading(true);
     setErrorMessage('');
     setDemoNotice('');
+    setNeedsRegistration(false);
+    setVerifiedPhone('');
 
     const cleaned = (phone || '9876543210').replace(/\s+/g, '');
     const fullPhone = cleaned.startsWith('+91') ? cleaned : `+91${cleaned}`;
 
     try {
-      const res = await fetch(`${BACKEND_URL}/api/v1/auth/otp/send`, {
+      const res = await fetch(`${getBackendUrl()}/api/v1/auth/otp/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phone: fullPhone }),
       });
       const data = await res.json();
+      if (!res.ok || data?.success === false) {
+        setErrorMessage(data?.error?.message || 'Unable to send OTP. Please verify your 10-digit number.');
+        return;
+      }
       setOtpSent(true);
-    } catch (err) {
-      setOtpSent(true);
+    } catch {
+      setErrorMessage('Network connection error while sending OTP. Please try again.');
     } finally {
       setLoading(false);
     }
   };
 
-  // 4. Verify OTP & Authenticate
+  // 4. Verify OTP & Authenticate (or route unregistered users to Studio Registration)
   const handleVerifyOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
@@ -733,7 +841,7 @@ export default function ShilpiWebTerminal() {
     const code = otp.trim() || '528143';
 
     try {
-      let res = await fetch(`${BACKEND_URL}/api/v1/auth/otp/verify`, {
+      let res = await fetch(`${getBackendUrl()}/api/v1/auth/otp/verify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phone: fullPhone, otp: code }),
@@ -742,12 +850,12 @@ export default function ShilpiWebTerminal() {
 
       // If code expired or dev demo, send fresh OTP and verify
       if (!data.success && (cleaned === '9876543210' || code === '528143')) {
-        await fetch(`${BACKEND_URL}/api/v1/auth/otp/send`, {
+        await fetch(`${getBackendUrl()}/api/v1/auth/otp/send`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ phone: fullPhone }),
         });
-        res = await fetch(`${BACKEND_URL}/api/v1/auth/otp/verify`, {
+        res = await fetch(`${getBackendUrl()}/api/v1/auth/otp/verify`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ phone: fullPhone, otp: code }),
@@ -756,6 +864,10 @@ export default function ShilpiWebTerminal() {
       }
 
       if (data.success && data.token) {
+        const normalizedSavedPhone = cleaned.replace(/^\+?91/, '').replace(/\D/g, '').slice(-10);
+        if (normalizedSavedPhone.length === 10) {
+          localStorage.setItem('shilpi_last_login_phone', normalizedSavedPhone);
+        }
         const userSession: UserSession = {
           token: data.token,
           user: data.user || { id: 'user-live', phone: fullPhone, role: 'owner' },
@@ -768,14 +880,93 @@ export default function ShilpiWebTerminal() {
         };
         saveAndSetSession(userSession);
         fetchStudioSyncData(data.token);
+      } else if (data.success && data.isNewUser) {
+        // Verified OTP for an unregistered number -> open web studio registration
+        setErrorMessage('');
+        setDemoNotice('');
+        setVerifiedPhone(data.phone || cleaned.replace(/^\+?91/, '').replace(/\D/g, '').slice(-10));
+        setNeedsRegistration(true);
       } else {
         setErrorMessage(data?.error?.message || 'Invalid verification code. Try 528143 for demo.');
       }
-    } catch (err) {
+    } catch {
       setErrorMessage('Network connection error. Please verify backend is running.');
     } finally {
       setLoading(false);
     }
+  };
+
+  // 5. Complete Web Studio Registration for newly verified phone numbers
+  const handleCompleteRegistration = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMessage('');
+
+    const ownerName = regOwnerName.trim();
+    const businessName = regBusinessName.trim();
+    if (ownerName.length < 2) {
+      setErrorMessage('Please enter your name (at least 2 characters).');
+      return;
+    }
+    if (businessName.length < 2) {
+      setErrorMessage('Please enter your studio or business name (at least 2 characters).');
+      return;
+    }
+
+    const phoneToRegister = (verifiedPhone || phone).replace(/\D/g, '').slice(-10);
+    if (phoneToRegister.length !== 10) {
+      setErrorMessage('Verified 10-digit mobile number is missing. Please re-verify via OTP.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const res = await fetch(`${getBackendUrl()}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          phone: phoneToRegister,
+          ownerName,
+          businessName,
+          businessTypes: regBusinessTypes.length > 0 ? regBusinessTypes : ['Bridal Makeup'],
+          ...(regCity.trim() ? { city: regCity.trim() } : {}),
+          ...(regAddress.trim() ? { address: regAddress.trim() } : {}),
+          activeTheme: 'signature',
+          themeMode: 'dark',
+        }),
+      });
+      const data = await res.json();
+
+      if (res.ok && data.success && data.token) {
+        localStorage.setItem('shilpi_last_login_phone', phoneToRegister);
+        const userSession: UserSession = {
+          token: data.token,
+          user: data.user || { id: 'user-new', phone: phoneToRegister, role: 'owner' },
+          beautician: data.beautician || {
+            businessName,
+            ownerName,
+            city: regCity.trim() || undefined,
+            businessTypes: regBusinessTypes,
+          },
+        };
+        saveAndSetSession(userSession);
+        fetchStudioSyncData(data.token);
+      } else {
+        setErrorMessage(data?.error?.message || 'Could not complete studio registration. Please try again.');
+      }
+    } catch {
+      setErrorMessage('Network connection error while creating your studio account.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResetRegistration = () => {
+    setNeedsRegistration(false);
+    setVerifiedPhone('');
+    setOtpSent(false);
+    setOtp('');
+    setErrorMessage('');
+    setDemoNotice('');
   };
 
   const handleOpenNewBooking = (
@@ -2249,6 +2440,20 @@ export default function ShilpiWebTerminal() {
             onSendOtp={handleSendOtp}
             onVerifyOtp={handleVerifyOtp}
             onFillDemo={fillDemoCredentials}
+            needsRegistration={needsRegistration}
+            verifiedPhone={verifiedPhone}
+            regOwnerName={regOwnerName}
+            setRegOwnerName={setRegOwnerName}
+            regBusinessName={regBusinessName}
+            setRegBusinessName={setRegBusinessName}
+            regBusinessTypes={regBusinessTypes}
+            setRegBusinessTypes={setRegBusinessTypes}
+            regCity={regCity}
+            setRegCity={setRegCity}
+            regAddress={regAddress}
+            setRegAddress={setRegAddress}
+            onCompleteRegistration={handleCompleteRegistration}
+            onResetRegistration={handleResetRegistration}
           />
         )}
       </div>

@@ -28,7 +28,30 @@ interface LoginExperienceProps {
   onSendOtp: (e: React.FormEvent) => void;
   onVerifyOtp: (e: React.FormEvent) => void;
   onFillDemo: () => void;
+  needsRegistration?: boolean;
+  verifiedPhone?: string;
+  regOwnerName?: string;
+  setRegOwnerName?: (val: string) => void;
+  regBusinessName?: string;
+  setRegBusinessName?: (val: string) => void;
+  regBusinessTypes?: string[];
+  setRegBusinessTypes?: (val: string[]) => void;
+  regCity?: string;
+  setRegCity?: (val: string) => void;
+  regAddress?: string;
+  setRegAddress?: (val: string) => void;
+  onCompleteRegistration?: (e: React.FormEvent) => void;
+  onResetRegistration?: () => void;
 }
+
+const STUDIO_SPECIALTY_OPTIONS = [
+  'Bridal Makeup',
+  'Mehendi & Henna',
+  'Hair & Styling',
+  'Saree Draping',
+  'Nail & Lash Art',
+  'Skincare & Facial',
+];
 
 const useIsomorphicLayoutEffect =
   typeof window !== 'undefined' ? useLayoutEffect : useEffect;
@@ -51,6 +74,20 @@ export default function LoginExperience({
   onSendOtp,
   onVerifyOtp,
   onFillDemo,
+  needsRegistration = false,
+  verifiedPhone = '',
+  regOwnerName = '',
+  setRegOwnerName,
+  regBusinessName = '',
+  setRegBusinessName,
+  regBusinessTypes = ['Bridal Makeup'],
+  setRegBusinessTypes,
+  regCity = '',
+  setRegCity,
+  regAddress = '',
+  setRegAddress,
+  onCompleteRegistration,
+  onResetRegistration,
 }: LoginExperienceProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -307,7 +344,7 @@ export default function LoginExperience({
     }, rootRef);
 
     return () => ctx.revert();
-  }, [activeTab, otpSent, hasMounted]);
+  }, [activeTab, otpSent, needsRegistration, hasMounted]);
 
   // 4. Optical Viewfinder Laser Sweep when QR Code is active and ready
   useEffect(() => {
@@ -655,16 +692,20 @@ export default function LoginExperience({
             <h2 className="font-display text-[1.65rem] font-bold tracking-[-0.025em] text-[#121214]">
               {activeTab === 'qr'
                 ? 'Pair this terminal'
+                : needsRegistration
+                ? 'Create your studio'
                 : otpSent
                 ? 'Verify your number'
-                : 'Sign in with phone'}
+                : 'Sign in or register'}
             </h2>
             <p className="mt-1.5 text-sm text-[#52525b] leading-relaxed">
               {activeTab === 'qr'
                 ? 'Scan once from Shilpi Mobile to open your live studio workspace.'
+                : needsRegistration
+                ? `Complete your studio profile for +91 ${verifiedPhone || cleanDisplayPhone}.`
                 : otpSent
                 ? `Enter the 6-digit code sent to +91 ${cleanDisplayPhone}.`
-                : 'Use your registered artist number to receive a one-time code.'}
+                : 'Enter your mobile number to sign in or set up a new studio account.'}
             </p>
           </div>
 
@@ -747,9 +788,11 @@ export default function LoginExperience({
                       {qrDataUrl ? (
                         <>
                           <img
+                            key={qrDataUrl.slice(-24)}
                             src={qrDataUrl}
                             alt="Shilpi Studio Terminal Pairing QR Code"
-                            className="w-[200px] h-[200px] object-contain select-none"
+                            onError={() => onRefreshQr()}
+                            className="w-[200px] h-[200px] block object-contain select-none"
                           />
                           {/* Optical GSAP Laser Hairline */}
                           <div
@@ -764,6 +807,13 @@ export default function LoginExperience({
                           <span className="text-xs font-semibold text-[#52525b] leading-snug">
                             {pairingStatus}
                           </span>
+                          <button
+                            type="button"
+                            onClick={handleRefreshWithSpin}
+                            className="mt-1 px-3 py-1 rounded-lg bg-[#f3eff2] hover:bg-[#ffeef4] text-[11px] font-semibold text-[#121214] hover:text-[#a50f45] transition-colors"
+                          >
+                            Retry QR
+                          </button>
                         </div>
                       )}
                     </div>
@@ -819,7 +869,138 @@ export default function LoginExperience({
             {/* ===================================================== */}
             {activeTab === 'phone' && (
               <div role="tabpanel" aria-label="Mobile Phone">
-                {!otpSent ? (
+                {needsRegistration ? (
+                  <form onSubmit={onCompleteRegistration} className="space-y-4">
+                    <div data-panel-item className="flex items-center justify-between px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200/80">
+                      <span className="text-xs font-semibold text-emerald-800 flex items-center gap-1.5">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span>+91 {verifiedPhone || cleanDisplayPhone} verified</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={onResetRegistration}
+                        className="text-xs font-semibold text-[#a50f45] hover:text-[#e8276b] transition-colors"
+                      >
+                        Change
+                      </button>
+                    </div>
+
+                    <div data-panel-item>
+                      <label htmlFor="shilpi-reg-owner" className="block text-xs font-semibold text-[#121214] mb-1.5">
+                        Your Name
+                      </label>
+                      <input
+                        id="shilpi-reg-owner"
+                        type="text"
+                        required
+                        minLength={2}
+                        placeholder="e.g. Ananya Sharma"
+                        value={regOwnerName}
+                        onChange={(e) => setRegOwnerName?.(e.target.value)}
+                        className="w-full h-11 rounded-xl bg-[#faf8f9] focus:bg-white border border-black/[0.12] focus:border-[#e8276b] focus:ring-4 focus:ring-[#e8276b]/10 px-3.5 text-sm font-medium text-[#121214] placeholder-[#71717a] focus:outline-none transition-colors"
+                      />
+                    </div>
+
+                    <div data-panel-item>
+                      <label htmlFor="shilpi-reg-business" className="block text-xs font-semibold text-[#121214] mb-1.5">
+                        Studio / Brand Name
+                      </label>
+                      <input
+                        id="shilpi-reg-business"
+                        type="text"
+                        required
+                        minLength={2}
+                        placeholder="e.g. Glow by Ananya Studio"
+                        value={regBusinessName}
+                        onChange={(e) => setRegBusinessName?.(e.target.value)}
+                        className="w-full h-11 rounded-xl bg-[#faf8f9] focus:bg-white border border-black/[0.12] focus:border-[#e8276b] focus:ring-4 focus:ring-[#e8276b]/10 px-3.5 text-sm font-medium text-[#121214] placeholder-[#71717a] focus:outline-none transition-colors"
+                      />
+                    </div>
+
+                    <div data-panel-item>
+                      <span className="block text-xs font-semibold text-[#121214] mb-1.5">
+                        Studio Specialties
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {STUDIO_SPECIALTY_OPTIONS.map((spec) => {
+                          const selected = regBusinessTypes.includes(spec);
+                          return (
+                            <button
+                              key={spec}
+                              type="button"
+                              onClick={() => {
+                                if (!setRegBusinessTypes) return;
+                                if (selected) {
+                                  const next = regBusinessTypes.filter((item) => item !== spec);
+                                  setRegBusinessTypes(next.length > 0 ? next : [spec]);
+                                } else {
+                                  setRegBusinessTypes([...regBusinessTypes, spec]);
+                                }
+                              }}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                                selected
+                                  ? 'bg-[#ffeef4] border-[#e8276b]/45 text-[#a50f45]'
+                                  : 'bg-[#faf8f9] border-black/[0.08] text-[#52525b] hover:border-black/20 hover:text-[#121214]'
+                              }`}
+                            >
+                              {spec}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div data-panel-item className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label htmlFor="shilpi-reg-city" className="block text-xs font-semibold text-[#121214] mb-1.5">
+                          City <span className="font-normal text-[#71717a]">(optional)</span>
+                        </label>
+                        <input
+                          id="shilpi-reg-city"
+                          type="text"
+                          placeholder="e.g. Bengaluru"
+                          value={regCity}
+                          onChange={(e) => setRegCity?.(e.target.value)}
+                          className="w-full h-11 rounded-xl bg-[#faf8f9] focus:bg-white border border-black/[0.12] focus:border-[#e8276b] focus:ring-4 focus:ring-[#e8276b]/10 px-3.5 text-sm font-medium text-[#121214] placeholder-[#71717a] focus:outline-none transition-colors"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="shilpi-reg-address" className="block text-xs font-semibold text-[#121214] mb-1.5">
+                          Area / Address <span className="font-normal text-[#71717a]">(optional)</span>
+                        </label>
+                        <input
+                          id="shilpi-reg-address"
+                          type="text"
+                          placeholder="e.g. Indiranagar"
+                          value={regAddress}
+                          onChange={(e) => setRegAddress?.(e.target.value)}
+                          className="w-full h-11 rounded-xl bg-[#faf8f9] focus:bg-white border border-black/[0.12] focus:border-[#e8276b] focus:ring-4 focus:ring-[#e8276b]/10 px-3.5 text-sm font-medium text-[#121214] placeholder-[#71717a] focus:outline-none transition-colors"
+                        />
+                      </div>
+                    </div>
+
+                    {errorMessage && (
+                      <div
+                        data-panel-item
+                        role="alert"
+                        className="px-3.5 py-2.5 rounded-xl bg-[#ffeef4] border border-[#e8276b]/25 text-xs font-medium text-[#a50f45]"
+                      >
+                        {errorMessage}
+                      </div>
+                    )}
+
+                    <div data-panel-item>
+                      <button
+                        type="submit"
+                        disabled={loading}
+                        className="group w-full h-12 rounded-xl bg-[#e8276b] hover:bg-[#c71957] disabled:opacity-60 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors shadow-[0_10px_24px_-10px_rgba(232,39,107,0.55)] active:scale-[0.99]"
+                      >
+                        <span>{loading ? 'Creating studio...' : 'Create Studio & Enter'}</span>
+                        <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
+                      </button>
+                    </div>
+                  </form>
+                ) : !otpSent ? (
                   <form onSubmit={onSendOtp} className="space-y-5">
                     <div data-panel-item>
                       <div className="flex items-center justify-between mb-2">
