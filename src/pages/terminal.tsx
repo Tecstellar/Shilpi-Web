@@ -46,7 +46,7 @@ import { SubscriptionView } from '@/components/SubscriptionView';
 import { SettingsView } from '@/components/SettingsView';
 import { BookingDetailModal } from '@/components/BookingDetailModal';
 
-const RAW_BACKEND_URL = process.env.NEXT_PUBLIC_API_URL || 'http://32.237.40.95:4000';
+const RAW_BACKEND_URL = process.env.NEXT_PUBLIC_API_URL || 'https://api.shilpiapp.tecstellar.com';
 // Strip trailing /api/v1 or /api to prevent Socket.IO from treating it as an invalid namespace
 const BACKEND_BASE = RAW_BACKEND_URL.replace(/\/api(\/v1)?\/?$/, '');
 
