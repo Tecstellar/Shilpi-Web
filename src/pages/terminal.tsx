@@ -117,6 +117,7 @@ const useIsomorphicLayoutEffect =
 
 interface UserSession {
   token: string;
+  refreshToken?: string;
   user: { id: string; phone: string; role: string };
   beautician: {
     businessName: string;
@@ -193,6 +194,8 @@ export default function ShilpiWebTerminal() {
   const qrRetryAttemptRef = useRef<number>(0);
   const activeTabRef = useRef<'phone' | 'qr'>(activeTab);
   const sessionRef = useRef<UserSession | null>(session);
+  const refreshPromiseRef = useRef<Promise<string | null> | null>(null);
+  const lastTokenRefreshAtRef = useRef<number>(Date.now());
 
   useEffect(() => {
     activeTabRef.current = activeTab;
@@ -206,9 +209,13 @@ export default function ShilpiWebTerminal() {
     if (isPairedRef.current) return;
     isPairedRef.current = true;
     sessionRef.current = userSession;
+    lastTokenRefreshAtRef.current = Date.now();
     setNeedsRegistration(false);
     setSession(userSession);
     localStorage.setItem('shilpi_token', userSession.token);
+    if (userSession.refreshToken) {
+      localStorage.setItem('shilpi_refresh_token', userSession.refreshToken);
+    }
     localStorage.setItem('shilpi_user_session', JSON.stringify(userSession));
   }, []);
 
@@ -409,6 +416,7 @@ export default function ShilpiWebTerminal() {
         console.log('[Terminal Socket] Real-time pairing authenticated!');
         const userSession: UserSession = {
           token: data.token,
+          refreshToken: data.refreshToken,
           user: data.user,
           beautician: data.beautician,
         };
@@ -436,6 +444,7 @@ export default function ShilpiWebTerminal() {
             console.log('[Terminal Polling] Pairing detected via HTTP safety net!');
             saveAndSetSession({
               token: data.token,
+              refreshToken: data.refreshToken,
               user: data.user,
               beautician: data.beautician,
             });
@@ -486,8 +495,9 @@ export default function ShilpiWebTerminal() {
     }
   }, [session, activeTab, qrDataUrl, requestFreshQrSession]);
 
-  const handleLogout = () => {
+  const clearLocalSessionState = useCallback(() => {
     localStorage.removeItem('shilpi_token');
+    localStorage.removeItem('shilpi_refresh_token');
     localStorage.removeItem('shilpi_user_session');
     localStorage.removeItem(LOCAL_STORAGE_CACHE_KEY);
     isPairedRef.current = false;
@@ -511,7 +521,98 @@ export default function ShilpiWebTerminal() {
     setVerifiedPhone('');
     setErrorMessage('');
     setDemoNotice('');
-  };
+  }, []);
+
+  const handleLogout = useCallback(() => {
+    const token = sessionRef.current?.token || (typeof window !== 'undefined' ? localStorage.getItem('shilpi_token') : null);
+    const refreshToken =
+      sessionRef.current?.refreshToken ||
+      (typeof window !== 'undefined' ? localStorage.getItem('shilpi_refresh_token') : null);
+
+    if (token || refreshToken) {
+      fetch(`${getBackendUrl()}/api/v1/auth/logout`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ ...(refreshToken ? { refreshToken } : {}) }),
+        keepalive: true,
+      }).catch(() => {});
+    }
+
+    clearLocalSessionState();
+  }, [clearLocalSessionState]);
+
+  // Single-flight short access-token refresh using stored rotating refresh token
+  const refreshWebAccessToken = useCallback(async (): Promise<string | null> => {
+    if (refreshPromiseRef.current) {
+      return refreshPromiseRef.current;
+    }
+
+    const run = (async () => {
+      const refreshToken =
+        sessionRef.current?.refreshToken ||
+        (typeof window !== 'undefined' ? localStorage.getItem('shilpi_refresh_token') : null);
+      if (!refreshToken) return null;
+
+      try {
+        const res = await fetch(`${getBackendUrl()}/api/v1/auth/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken }),
+        });
+        const data = await res.json().catch(() => null);
+        const nextAccess = data?.accessToken || data?.token;
+
+        if (res.ok && data?.success && nextAccess) {
+          const nextRefresh = data.refreshToken || refreshToken;
+          const baseSession = sessionRef.current || {
+            token: nextAccess,
+            user: data.user,
+            beautician: data.beautician,
+          };
+          const updatedSession: UserSession = {
+            ...baseSession,
+            token: nextAccess,
+            refreshToken: nextRefresh,
+            ...(data.user ? { user: data.user } : {}),
+            ...(data.beautician ? { beautician: data.beautician } : {}),
+          };
+          sessionRef.current = updatedSession;
+          lastTokenRefreshAtRef.current = Date.now();
+          setSession(updatedSession);
+          localStorage.setItem('shilpi_token', nextAccess);
+          localStorage.setItem('shilpi_refresh_token', nextRefresh);
+          localStorage.setItem('shilpi_user_session', JSON.stringify(updatedSession));
+          return nextAccess;
+        }
+
+        if (res.status === 401 || res.status === 403) {
+          clearLocalSessionState();
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    })().finally(() => {
+      refreshPromiseRef.current = null;
+    });
+
+    refreshPromiseRef.current = run;
+    return run;
+  }, [clearLocalSessionState]);
+
+  // Proactively refresh the 15m access token every 10m while logged in so mutations stay seamless
+  useEffect(() => {
+    if (!session?.refreshToken) return;
+    const refreshTimer = setInterval(() => {
+      if (Date.now() - lastTokenRefreshAtRef.current >= 10 * 60 * 1000) {
+        void refreshWebAccessToken();
+      }
+    }, 60 * 1000);
+    return () => clearInterval(refreshTimer);
+  }, [session?.refreshToken, refreshWebAccessToken]);
 
   // GSAP subtle entrance when switching sidebar sections
   useIsomorphicLayoutEffect(() => {
@@ -529,16 +630,31 @@ export default function ShilpiWebTerminal() {
 
   const fetchStudioSyncData = useCallback(async (token: string, silent: boolean = true) => {
     try {
-      const headers = { Authorization: `Bearer ${token}` };
+      const apiBase = getBackendUrl();
+      let activeToken = token;
+      let headers = { Authorization: `Bearer ${activeToken}` };
+      const meProbe = await fetch(`${apiBase}/api/v1/auth/me`, { headers }).catch(() => null);
+      if (meProbe?.status === 401) {
+        const nextToken = await refreshWebAccessToken();
+        if (!nextToken) return;
+        activeToken = nextToken;
+        headers = { Authorization: `Bearer ${activeToken}` };
+      }
+
+      const meResPromise =
+        meProbe && meProbe.status !== 401
+          ? meProbe.json().catch(() => null)
+          : fetch(`${apiBase}/api/v1/auth/me`, { headers }).then((r) => r.json()).catch(() => null);
+
       const [bookingsRes, expensesRes, overviewRes, clientsRes, packagesRes, meRes, galleryRes, remindersRes] = await Promise.all([
-        fetch(`${BACKEND_URL}/api/v1/bookings`, { headers }).then((r) => r.json()).catch(() => null),
-        fetch(`${BACKEND_URL}/api/v1/expenses`, { headers }).then((r) => r.json()).catch(() => null),
-        fetch(`${BACKEND_URL}/api/v1/dashboard/overview`, { headers }).then((r) => r.json()).catch(() => null),
-        fetch(`${BACKEND_URL}/api/v1/clients`, { headers }).then((r) => r.json()).catch(() => null),
-        fetch(`${BACKEND_URL}/api/v1/packages`, { headers }).then((r) => r.json()).catch(() => null),
-        fetch(`${BACKEND_URL}/api/v1/auth/me`, { headers }).then((r) => r.json()).catch(() => null),
-        fetch(`${BACKEND_URL}/api/v1/gallery`, { headers }).then((r) => r.json()).catch(() => null),
-        fetch(`${BACKEND_URL}/api/v1/reminders`, { headers }).then((r) => r.json()).catch(() => null),
+        fetch(`${apiBase}/api/v1/bookings`, { headers }).then((r) => r.json()).catch(() => null),
+        fetch(`${apiBase}/api/v1/expenses`, { headers }).then((r) => r.json()).catch(() => null),
+        fetch(`${apiBase}/api/v1/dashboard/overview`, { headers }).then((r) => r.json()).catch(() => null),
+        fetch(`${apiBase}/api/v1/clients`, { headers }).then((r) => r.json()).catch(() => null),
+        fetch(`${apiBase}/api/v1/packages`, { headers }).then((r) => r.json()).catch(() => null),
+        meResPromise,
+        fetch(`${apiBase}/api/v1/gallery`, { headers }).then((r) => r.json()).catch(() => null),
+        fetch(`${apiBase}/api/v1/reminders`, { headers }).then((r) => r.json()).catch(() => null),
       ]);
 
       let nextAppointments: StudioBooking[] = [];
@@ -870,6 +986,7 @@ export default function ShilpiWebTerminal() {
         }
         const userSession: UserSession = {
           token: data.token,
+          refreshToken: data.refreshToken,
           user: data.user || { id: 'user-live', phone: fullPhone, role: 'owner' },
           beautician: data.beautician || {
             businessName: 'Shilpi Makeovers',
@@ -940,6 +1057,7 @@ export default function ShilpiWebTerminal() {
         localStorage.setItem('shilpi_last_login_phone', phoneToRegister);
         const userSession: UserSession = {
           token: data.token,
+          refreshToken: data.refreshToken,
           user: data.user || { id: 'user-new', phone: phoneToRegister, role: 'owner' },
           beautician: data.beautician || {
             businessName,
